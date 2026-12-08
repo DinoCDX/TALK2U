@@ -24,55 +24,74 @@ jobs:
   android:
     name: Android test app (build and unit tests)
     runs-on: ubuntu-latest
-    env:
-      NDK_VERSION: "27.0.12077973"
     steps:
       - uses: actions/checkout@v4
+
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android,x86_64-linux-android
+
       - name: Install protoc (needed by libsignal)
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "17"
-      # GitHub's Ubuntu runners already include the Android SDK and accept its licenses.
-      # Installing only the packages we need is more reliable than setup-android, which
-      # fails while updating cmdline-tools on current runners.
-      - name: Install SDK components
+
+      # GitHub's Ubuntu runners ship with the Android SDK, sdkmanager, and an NDK.
+      # Everything below works out paths in the shell, because workflow expressions
+      # can't see runner variables such as ANDROID_SDK_ROOT.
+      - name: Locate the Android SDK tools and NDK
         shell: bash
         run: |
-          # The runner's sdkmanager lives under a versioned cmdline-tools folder, and it isn't on PATH.
-          # Find the newest one rather than hard-coding a version.
-          SDKMANAGER=$(find "$ANDROID_SDK_ROOT/cmdline-tools" -path '*/bin/sdkmanager' 2>/dev/null | sort -V | tail -n 1)
+          set -euo pipefail
+          SDK="$ANDROID_SDK_ROOT"
+          echo "SDK: $SDK"
+
+          SDKMANAGER=$(find "$SDK/cmdline-tools" -path '*/bin/sdkmanager' 2>/dev/null | sort -V | tail -n 1)
           if [ -z "$SDKMANAGER" ]; then
-            echo "No sdkmanager under $ANDROID_SDK_ROOT/cmdline-tools"
-            ls -la "$ANDROID_SDK_ROOT" || true
-            exit 1
+            echo "No sdkmanager under $SDK/cmdline-tools"; ls -la "$SDK" || true; exit 1
           fi
-          echo "Using $SDKMANAGER"
-          "$SDKMANAGER" --install "platforms;android-35" "build-tools;35.0.0" "ndk;${NDK_VERSION}"
-          echo "ANDROID_NDK_HOME=$ANDROID_SDK_ROOT/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+          echo "SDKMANAGER=$SDKMANAGER" >> "$GITHUB_ENV"
+
+          # Use the NDK the runner already has. Install one only if it's missing.
+          NDK=$(ls -d "$SDK"/ndk/*/ 2>/dev/null | sort -V | tail -n 1 | sed 's#/$##' || true)
+          if [ -z "$NDK" ]; then
+            "$SDKMANAGER" --install "ndk;27.0.12077973"
+            NDK=$(ls -d "$SDK"/ndk/*/ | sort -V | tail -n 1 | sed 's#/$##')
+          fi
+          if [ ! -f "$NDK/source.properties" ]; then
+            echo "NDK at $NDK looks incomplete"; exit 1
+          fi
+          echo "ANDROID_NDK_HOME=$NDK" >> "$GITHUB_ENV"
+          echo "Using NDK: $NDK"
+
+          "$SDKMANAGER" --install "platforms;android-35" "build-tools;35.0.0"
+
       - uses: Swatinem/rust-cache@v2
+
       - name: Install cargo-ndk
         run: cargo install cargo-ndk --locked
+
       - name: Build native libraries for the emulator and devices
-        env:
-          ANDROID_NDK_HOME: ${{ env.ANDROID_SDK_ROOT }}/ndk/${{ env.NDK_VERSION }}
         run: cargo ndk -t arm64-v8a -t x86_64 -o android/app/src/main/jniLibs build --release --features ffi
+
       - name: Generate Kotlin bindings
         run: |
           cargo build --release --features cli
           cargo run --release --features cli --bin uniffi-bindgen -- generate \
             --library target/release/libp2p_core.so --language kotlin \
             --out-dir android/app/src/main/java
+
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.9"
+
       - name: Unit tests and debug APK
         working-directory: android
         run: gradle testDebugUnitTest assembleDebug --no-daemon
+
       - uses: actions/upload-artifact@v4
         with:
           name: p2p-test-debug-apk
