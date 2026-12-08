@@ -8,9 +8,6 @@ jobs:
   rust:
     name: Rust core (test, clippy)
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: p2p-core
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -19,8 +16,6 @@ jobs:
       - name: Install protoc (needed by libsignal)
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
       - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: p2p-core
       - name: Test
         run: cargo test --features ffi --no-fail-fast
       - name: Clippy
@@ -48,22 +43,18 @@ jobs:
           yes | sdkmanager --licenses > /dev/null
           sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;${NDK_VERSION}"
       - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: p2p-core
       - name: Install cargo-ndk
         run: cargo install cargo-ndk --locked
       - name: Build native libraries for the emulator and devices
-        working-directory: p2p-core
         env:
           ANDROID_NDK_HOME: ${{ env.ANDROID_SDK_ROOT }}/ndk/${{ env.NDK_VERSION }}
-        run: cargo ndk -t arm64-v8a -t x86_64 -o ../android/app/src/main/jniLibs build --release --features ffi
+        run: cargo ndk -t arm64-v8a -t x86_64 -o android/app/src/main/jniLibs build --release --features ffi
       - name: Generate Kotlin bindings
-        working-directory: p2p-core
         run: |
           cargo build --release --features cli
           cargo run --release --features cli --bin uniffi-bindgen -- generate \
             --library target/release/libp2p_core.so --language kotlin \
-            --out-dir ../android/app/src/main/java
+            --out-dir android/app/src/main/java
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.9"

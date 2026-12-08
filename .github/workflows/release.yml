@@ -1,0 +1,84 @@
+name: Release
+
+# Run by hand from the Actions tab. It checks the version, runs the tests, then tags the
+# commit and publishes a GitHub release with zip archives.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to release, for example 0.3.0 (must match Cargo.toml)"
+        required: true
+        type: string
+      prerelease:
+        description: "Mark the release as a pre-release"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build and publish v${{ inputs.version }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check the version
+        run: |
+          V="${{ inputs.version }}"
+          if ! [[ "$V" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+            echo "Version '$V' is not semver (X.Y.Z)"; exit 1
+          fi
+          CARGO_V=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          if [ "$CARGO_V" != "$V" ]; then
+            echo "Cargo.toml has version $CARGO_V but you asked for $V. Bump Cargo.toml first."; exit 1
+          fi
+          if git rev-parse -q --verify "refs/tags/v$V" >/dev/null; then
+            echo "Tag v$V already exists"; exit 1
+          fi
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Install protoc (needed by libsignal)
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler zip
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test --features ffi --no-fail-fast
+      - name: Clippy
+        run: cargo clippy --all-targets --features ffi -- -D warnings
+
+      - name: Build release artifacts
+        run: |
+          V="${{ inputs.version }}"
+          mkdir -p dist
+          cargo build --release --features ffi
+          cp target/release/libp2p_core.so dist/
+          (cd dist && zip -j "p2p-core-$V-linux-x86_64.zip" libp2p_core.so && rm libp2p_core.so)
+
+          cargo build --release --features cli
+          cargo run --release --features cli --bin uniffi-bindgen -- generate \
+            --library target/release/libp2p_core.so --language kotlin --out-dir kotlin-bindings
+          (cd kotlin-bindings && zip -r "../dist/p2p-core-$V-kotlin-bindings.zip" .)
+
+          git archive --format=zip --prefix="p2p-core-$V/" -o "dist/p2p-core-$V-source.zip" HEAD
+
+          (cd dist && sha256sum *.zip > SHA256SUMS.txt)
+          ls -la dist
+
+      - name: Tag and publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          V="${{ inputs.version }}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "v$V" -m "p2p-core v$V"
+          git push origin "v$V"
+          PRE=""
+          if [ "${{ inputs.prerelease }}" = "true" ]; then PRE="--prerelease"; fi
+          gh release create "v$V" dist/* \
+            --title "p2p-core v$V" --generate-notes $PRE
