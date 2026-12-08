@@ -1,0 +1,131 @@
+//! Transport tests over real loopback sockets.
+
+use p2p_core::envelope::MAX_MESSAGE;
+use p2p_core::transport::{deliver, deliver_many, Handler, Listener, Received};
+use p2p_core::{open, seal, Identity, PublicIdentity, SendMeta};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::Arc;
+use std::time::Duration;
+
+const T0: u64 = 1_800_000_000;
+const WAIT: Duration = Duration::from_secs(5);
+
+/// A listener that forwards every accepted envelope to a channel and ACKs.
+fn listener_with_inbox(me: &Identity, contacts: &[PublicIdentity]) -> (Listener, Receiver<Received>) {
+    let (tx, rx) = mpsc::channel();
+    let handler: Handler = Arc::new(move |r: &Received| tx.send(r.clone()).is_ok());
+    (Listener::bind("127.0.0.1:0", me, contacts, handler).unwrap(), rx)
+}
+
+#[test]
+fn contact_delivers_and_listener_authenticates_sender() {
+    let alice = Identity::generate();
+    let bob = Identity::generate();
+    let (listener, inbox) = listener_with_inbox(&bob, &[alice.public()]);
+    let addr = listener.local_addr().to_string();
+
+    let wire = seal(&alice, &bob.public(), b"hello over the wire", SendMeta::at(T0)).unwrap();
+    deliver(&alice, &bob.public(), &addr, &wire).unwrap();
+
+    let got = inbox.recv_timeout(WAIT).unwrap();
+    assert_eq!(got.peer, *alice.public().agreement.as_bytes());
+    let opened = open(&bob, &got.wire).unwrap();
+    assert_eq!(opened.message, b"hello over the wire");
+    assert_eq!(opened.sender, alice.public().signing);
+}
+
+#[test]
+fn stranger_is_refused_and_never_reaches_inbox() {
+    let alice = Identity::generate();
+    let bob = Identity::generate();
+    let mallory = Identity::generate();
+    let (listener, inbox) = listener_with_inbox(&bob, &[alice.public()]);
+    let addr = listener.local_addr().to_string();
+
+    let wire = seal(&mallory, &bob.public(), b"spam", SendMeta::at(T0)).unwrap();
+    assert!(deliver(&mallory, &bob.public(), &addr, &wire).is_err());
+    assert!(inbox.recv_timeout(Duration::from_millis(300)).is_err());
+}
+
+#[test]
+fn delivery_to_wrong_key_fails_handshake() {
+    let alice = Identity::generate();
+    let bob = Identity::generate();
+    let impostor = Identity::generate();
+    let (listener, inbox) = listener_with_inbox(&bob, &[alice.public()]);
+    let addr = listener.local_addr().to_string();
+
+    let wire = seal(&alice, &impostor.public(), b"for impostor", SendMeta::at(T0)).unwrap();
+    assert!(deliver(&alice, &impostor.public(), &addr, &wire).is_err());
+    assert!(inbox.recv_timeout(Duration::from_millis(300)).is_err());
+}
+
+#[test]
+fn handler_refusal_withholds_ack() {
+    // A failed durable store must not ACK, so the sender retries.
+    let alice = Identity::generate();
+    let bob = Identity::generate();
+    let refuse: Handler = Arc::new(|_: &Received| false);
+    let listener = Listener::bind("127.0.0.1:0", &bob, &[alice.public()], refuse).unwrap();
+    let addr = listener.local_addr().to_string();
+
+    let wire = seal(&alice, &bob.public(), b"unsaved", SendMeta::at(T0)).unwrap();
+    assert!(deliver(&alice, &bob.public(), &addr, &wire).is_err());
+}
+
+#[test]
+fn maximum_size_message_fits_one_frame() {
+    let alice = Identity::generate();
+    let bob = Identity::generate();
+    let (listener, inbox) = listener_with_inbox(&bob, &[alice.public()]);
+    let addr = listener.local_addr().to_string();
+
+    let big = vec![b'x'; MAX_MESSAGE];
+    let wire = seal(&alice, &bob.public(), &big, SendMeta::at(T0)).unwrap();
+    deliver(&alice, &bob.public(), &addr, &wire).unwrap();
+
+    let got = inbox.recv_timeout(WAIT).unwrap();
+    assert_eq!(open(&bob, &got.wire).unwrap().message.len(), MAX_MESSAGE);
+}
+
+#[test]
+fn redelivery_of_same_envelope_is_accepted_twice() {
+    // The transport doesn't deduplicate. The vault does, by message id.
+    let alice = Identity::generate();
+    let bob = Identity::generate();
+    let (listener, inbox) = listener_with_inbox(&bob, &[alice.public()]);
+    let addr = listener.local_addr().to_string();
+
+    let wire = seal(&alice, &bob.public(), b"once", SendMeta::at(T0)).unwrap();
+    deliver(&alice, &bob.public(), &addr, &wire).unwrap();
+    deliver(&alice, &bob.public(), &addr, &wire).unwrap();
+    assert!(inbox.recv_timeout(WAIT).is_ok());
+    assert!(inbox.recv_timeout(WAIT).is_ok());
+}
+
+#[test]
+fn unreachable_address_returns_error() {
+    let alice = Identity::generate();
+    let bob = Identity::generate();
+    let wire = seal(&alice, &bob.public(), b"x", SendMeta::at(T0)).unwrap();
+    // Port 1 on loopback is almost certainly closed.
+    assert!(deliver(&alice, &bob.public(), "127.0.0.1:1", &wire).is_err());
+}
+
+#[test]
+fn batch_delivers_every_envelope_over_one_session() {
+    let alice = Identity::generate();
+    let bob = Identity::generate();
+    let (listener, inbox) = listener_with_inbox(&bob, &[alice.public()]);
+    let addr = listener.local_addr().to_string();
+
+    let wires: Vec<Vec<u8>> = (0..3u8)
+        .map(|i| seal(&alice, &bob.public(), &[i; 8], SendMeta::at(T0)).unwrap())
+        .collect();
+    let refs: Vec<&[u8]> = wires.iter().map(|w| w.as_slice()).collect();
+    assert_eq!(deliver_many(&alice, &bob.public(), &addr, &refs).unwrap(), 3);
+
+    for _ in 0..3 {
+        assert!(inbox.recv_timeout(WAIT).is_ok());
+    }
+}

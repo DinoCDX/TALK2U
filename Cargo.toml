@@ -1,0 +1,46 @@
+[package]
+name = "p2p-core"
+version = "0.2.0"
+edition = "2021"
+rust-version = "1.100"
+description = "Serverless end-to-end encrypted messaging core"
+license = "UNLICENSED"
+
+[lib]
+crate-type = ["lib", "cdylib", "staticlib"]
+
+[features]
+default = []
+ffi = ["dep:uniffi"]
+cli = ["ffi", "uniffi/cli"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+required-features = ["cli"]
+
+[dependencies]
+ed25519-dalek = { version = "2", features = ["rand_core", "zeroize"] }
+x25519-dalek = { version = "2", features = ["static_secrets", "zeroize"] }
+chacha20poly1305 = "0.10"
+rand_core = { version = "0.6", features = ["getrandom"] }
+blake3 = "1"
+zeroize = "1"
+thiserror = "1"
+futures = "0.3"
+rand = "0.9.4"
+snow = "0.9"
+rusqlite = { version = "0.32", features = ["bundled"] }
+uniffi = { version = "0.29", optional = true }
+
+[dev-dependencies]
+proptest = "1"
+
+[profile.release]
+lto = true
+codegen-units = 1
+panic = "abort"
+
+[dependencies.libsignal-protocol]
+git = "https://github.com/signalapp/libsignal"
+rev = "10415b1cce9e96880e6c0161d0380ec133790efc"

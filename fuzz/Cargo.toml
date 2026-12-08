@@ -1,0 +1,18 @@
+[package]
+name = "p2p-core-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+p2p-core = { path = ".." }
+
+[[bin]]
+name = "open_envelope"
+path = "fuzz_targets/open_envelope.rs"
+test = false
+doc = false
