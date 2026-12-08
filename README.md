@@ -61,6 +61,30 @@ Security-critical core of a serverless, end-to-end encrypted messenger.
   `stopListener`, `setRelay`, `setAddress`, `pollRelay`, `createGroup`, `updateGroupMembers`, and
   `sendGroupText`. `FfiRelay` hosts a relay. Errors are coarse, and send options are grouped in `FfiSendOptions`.
 
+## Contacts, invites, and QR codes
+
+- **Invites (`invite.rs`):** a checksummed string, `P2P1` plus base32, with the device's identity key,
+  its address, a one-time nonce, a 24-hour expiry, and an optional relay. Pasted invites tolerate spaces
+  and lowercase. `qr_svg` renders any text as an SVG QR code.
+- **Automatic contacts:** the scanner calls `accept_invite`, which sends a signed `Hello` (its identity,
+  address, key bundle, and the nonce) to the inviter. The inviter adds the scanner only if the nonce is one
+  it issued, unexpired, and unused, then sends its own bundle back. The invite is consumed on first use.
+- **Transport:** any key that completes the Noise handshake may connect. Authorization moved into the
+  message layer, so a contact added a moment ago can reach the listener without a restart. (Before this
+  change, a listener only accepted contacts that existed when it was bound.)
+- **Relay quotas:** `RelayLimits` caps the items stored per recipient and in total. Beyond the cap, PUTs fail.
+
+**Gateway, listener, and sender (this round):**
+- *Listener:* blocks in `accept` and is woken by a connection on drop, so a dropped listener frees its port at once
+  (no polling). Each IP address may hold at most `MAX_CONNECTIONS_PER_IP` (8) connections, so one host can't take every slot.
+- *Gateway (relay):* PUTs are rate-limited per source address with a token bucket (`puts_burst`, `puts_per_second`).
+  Storage is capped per recipient by bytes (`max_bytes_per_recipient`) as well as by items, and in total.
+- *Sender:* a flush delivers to up to 16 recipients at once, one session each. Retry delays are jittered between
+  half and the full backoff, so a recovered relay isn't hit by everyone at once.
+
+Not built yet: rate limiting for connection attempts from strangers at the message layer, removing a contact, and QR scanning
+(the camera is an app concern). Invite addresses must be reachable, so behind NAT an invite needs a relay.
+
 ## Message size
 
 | Limit | Value |
@@ -77,7 +101,7 @@ Oversize messages fail with `MessageTooLarge` before anything is queued.
 
 Run `cargo test --features ffi`. The build needs `protoc` installed (for libsignal). This covers 47 unit tests, 4 property-based tests on the
 untrusted-input path, 8 transport tests over loopback, 14 messenger tests, 5 group tests, 5 relay
-tests (including restart survival), and 5 FFI tests (including group and relay flows), 118 in total. Clippy runs clean with `-D warnings`. The messenger tests take about 25 seconds in
+tests (including restart survival), and 5 FFI tests (including group and relay flows), 133 in total. Clippy runs clean with `-D warnings`. The messenger tests take about 25 seconds in
 debug mode, mostly from the 16 MiB boundary test.
 
 ## Not implemented yet

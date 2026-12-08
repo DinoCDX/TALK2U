@@ -27,6 +27,8 @@ rand_core = { version = "0.6", features = ["getrandom"] }
 blake3 = "1"
 zeroize = "1"
 thiserror = "1"
+qrcode = "0.14"
+data-encoding = "2"
 futures = "0.3"
 rand = "0.9.4"
 snow = "0.9"

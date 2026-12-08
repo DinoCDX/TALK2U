@@ -136,3 +136,70 @@ fn persistent_relay_keeps_its_key_and_queue_across_restart() {
         let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
     }
 }
+
+#[test]
+fn relay_refuses_puts_beyond_its_total_quota() {
+    use p2p_core::relay::RelayLimits;
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let path = std::env::temp_dir().join(format!("p2p-relay-quota-{}-{nanos}.db", std::process::id()));
+    let limits = RelayLimits { max_items_per_recipient: 100, max_items_total: 2, ..RelayLimits::default() };
+    let server = RelayServer::bind_persistent_with_limits("127.0.0.1:0", &path, limits).unwrap();
+    let (key, addr) = (server.public_key(), server.local_addr().to_string());
+    let recipient = Identity::generate().public().signing.to_bytes();
+
+    relay::put(&key, &addr, &recipient, b"one").unwrap();
+    relay::put(&key, &addr, &recipient, b"two").unwrap();
+    assert!(relay::put(&key, &addr, &recipient, b"three").is_err(), "the third item exceeds the total quota");
+
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+    }
+}
+
+fn temp_db(tag: &str) -> std::path::PathBuf {
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    std::env::temp_dir().join(format!("p2p-relay-{tag}-{}-{nanos}.db", std::process::id()))
+}
+
+fn remove_db(path: &std::path::Path) {
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+    }
+}
+
+#[test]
+fn gateway_rate_limits_a_flooding_source() {
+    use p2p_core::relay::RelayLimits;
+    let path = temp_db("rate");
+    let limits = RelayLimits { puts_burst: 5, puts_per_second: 1.0, ..RelayLimits::default() };
+    let server = RelayServer::bind_persistent_with_limits("127.0.0.1:0", &path, limits).unwrap();
+    let (key, addr) = (server.public_key(), server.local_addr().to_string());
+    let recipient = Identity::generate().public().signing.to_bytes();
+
+    let started = std::time::Instant::now();
+    let (mut accepted, mut refused) = (0u32, 0u32);
+    for i in 0..20u8 {
+        match relay::put(&key, &addr, &recipient, &[i; 8]) {
+            Ok(()) => accepted += 1,
+            Err(_) => refused += 1,
+        }
+    }
+    let elapsed = started.elapsed().as_secs_f64();
+    assert!(refused > 0, "a burst of 20 must exceed a burst allowance of 5");
+    assert!(f64::from(accepted) <= 5.0 + elapsed + 1.0, "accepted {accepted} in {elapsed:.2}s");
+    remove_db(&path);
+}
+
+#[test]
+fn gateway_caps_bytes_held_per_recipient() {
+    use p2p_core::relay::RelayLimits;
+    let path = temp_db("bytes");
+    let limits = RelayLimits { max_bytes_per_recipient: 10, ..RelayLimits::default() };
+    let server = RelayServer::bind_persistent_with_limits("127.0.0.1:0", &path, limits).unwrap();
+    let (key, addr) = (server.public_key(), server.local_addr().to_string());
+    let recipient = Identity::generate().public().signing.to_bytes();
+
+    relay::put(&key, &addr, &recipient, &[1; 5]).unwrap();
+    assert!(relay::put(&key, &addr, &recipient, &[2; 6]).is_err(), "5 + 6 bytes exceed the 10-byte cap");
+    remove_db(&path);
+}

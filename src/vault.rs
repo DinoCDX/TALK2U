@@ -610,7 +610,7 @@ impl Vault {
     pub fn recent_inbox(&self, now: u64, limit: usize) -> Result<Vec<MessageId>, Error> {
         let mut stmt = self.db.prepare(
             "SELECT i.id FROM inbox i JOIN records r ON r.id = i.id
-             WHERE r.expires_at > ?1 ORDER BY i.stored_at DESC LIMIT ?2",
+             WHERE r.expires_at > ?1 ORDER BY i.stored_at DESC, i.rowid DESC LIMIT ?2",
         )?;
         let rows = stmt.query_map(params![ts(now), limit as i64], |r| r.get::<_, Vec<u8>>(0))?;
         let mut out = Vec::new();

@@ -25,6 +25,7 @@ use crate::group::sign_roster;
 use crate::identity::{Identity, PublicIdentity};
 use crate::message::{Body, MessageId, MAX_BODY_BYTES};
 use crate::ratchet::Ratchet;
+use crate::invite::{Hello, Invite, INVITE_TTL_SECS};
 use crate::relay;
 use crate::transport::{self, Handler, Listener, Received};
 use crate::vault::{ConversationId, OutboxItem, PublicKey, Vault};
@@ -32,6 +33,7 @@ use ed25519_dalek::VerifyingKey;
 use rand_core::{OsRng, RngCore};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Outgoing envelopes are abandoned after this long without an ACK.
@@ -44,6 +46,11 @@ const FRAME_HEADER: usize = 37;
 pub const CHUNK_BYTES: usize = MAX_MESSAGE - FRAME_HEADER;
 /// Most parts one message can split into.
 pub const MAX_PARTS: usize = MAX_BODY_BYTES.div_ceil(CHUNK_BYTES);
+/// One recipient's queued envelopes, keyed by address and recipient identity.
+type DeliveryGroup = ((String, [u8; 64]), Vec<OutboxItem>);
+
+/// Recipients delivered to at the same time.
+const MAX_PARALLEL_DELIVERIES: usize = 16;
 const SCOPE_DIRECT: u8 = 0;
 const SCOPE_GROUP: u8 = 1;
 /// Frame flag, covered by the envelope signature: disappear on screen lock.
@@ -454,43 +461,66 @@ impl Messenger {
                 self.vault.edit(*target, my, &stored, now).map(|_| ())
             }
             Body::Delete { target } => self.vault.delete(*target, my, now).map(|_| ()),
-            Body::Roster(_) | Body::Bundle(_) | Body::Ratchet(_) => Ok(()),
+            Body::Roster(_) | Body::Bundle(_) | Body::Ratchet(_) | Body::Hello(_) => Ok(()),
         }
     }
 
-    /// Delivers queued envelopes, one session per recipient. An envelope that fails
-    /// directly goes to the relay, if one is configured. Otherwise it backs off
-    /// exponentially (30 s up to 6 h) and is abandoned after 7 days.
+    /// Delivers queued envelopes. Recipients are served in parallel, up to `MAX_PARALLEL_DELIVERIES` at a time,
+    /// and each recipient gets one session. An envelope that fails directly goes to the relay, if one is
+    /// configured. Otherwise it backs off exponentially with jitter (30 s up to 6 h), and is abandoned after 7 days.
     pub fn flush(&mut self, now: u64) -> Result<FlushReport, Error> {
-        self.ratchet.rotate(&mut self.vault, now)?;
         let mut report = FlushReport::default();
         let mut groups: BTreeMap<(String, [u8; 64]), Vec<OutboxItem>> = BTreeMap::new();
         for item in self.vault.outbox_due(now)? {
             groups.entry((item.addr.clone(), item.recipient)).or_default().push(item);
         }
 
+        // Deliver in batches. Each batch runs its sessions in parallel, and the vault is only touched afterwards.
+        let me = &self.me;
+        let mut remaining = groups.into_iter();
+        let mut results: Vec<(Vec<OutboxItem>, usize)> = Vec::new();
+        loop {
+            let batch: Vec<DeliveryGroup> =
+                remaining.by_ref().take(MAX_PARALLEL_DELIVERIES).collect();
+            if batch.is_empty() {
+                break;
+            }
+            let delivered = thread::scope(|scope| {
+                let handles: Vec<_> = batch
+                    .into_iter()
+                    .map(|((addr, recipient), items)| {
+                        scope.spawn(move || {
+                            let acked = match PublicIdentity::from_bytes(&recipient) {
+                                Some(peer) => {
+                                    let wires: Vec<&[u8]> = items.iter().map(|i| i.wire.as_slice()).collect();
+                                    transport::deliver_many(me, &peer, &addr, &wires).unwrap_or(0)
+                                }
+                                None => 0,
+                            };
+                            (items, acked)
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("a delivery thread panicked"))
+                    .collect::<Vec<_>>()
+            });
+            results.extend(delivered);
+        }
+
         let relay = self.relay.clone();
         let mut relay_down = false;
-        for ((addr, recipient), items) in groups {
-            let peer = PublicIdentity::from_bytes(&recipient).ok_or(Error::Malformed)?;
-            let acked = {
-                let wires: Vec<&[u8]> = items.iter().map(|i| i.wire.as_slice()).collect();
-                transport::deliver_many(&self.me, &peer, &addr, &wires).unwrap_or(0)
-            };
-            let mut failed = Vec::new();
+        for (items, acked) in results {
             for (index, item) in items.into_iter().enumerate() {
                 if index < acked {
                     self.vault.outbox_remove(item.id)?;
                     report.delivered += 1;
-                } else {
-                    failed.push(item);
+                    continue;
                 }
-            }
-
-            for item in failed {
                 if let (Some((relay_pub, relay_addr)), false) = (&relay, relay_down) {
                     let mut signing = [0u8; 32];
-                    signing.copy_from_slice(&recipient[..32]);
+                    signing.copy_from_slice(&item.recipient[..32]);
                     match relay::put(relay_pub, relay_addr, &signing, &item.wire) {
                         Ok(()) => {
                             self.vault.outbox_remove(item.id)?;
@@ -512,7 +542,9 @@ impl Messenger {
             report.abandoned += 1;
         } else {
             let attempts = item.attempts.saturating_add(1);
-            let delay = (BASE_BACKOFF_SECS << attempts.min(20)).min(MAX_BACKOFF_SECS);
+            let base = (BASE_BACKOFF_SECS << attempts.min(20)).min(MAX_BACKOFF_SECS);
+            // Jitter spreads retries out, so a recovered relay isn't hit by everyone at once.
+            let delay = base / 2 + OsRng.next_u64() % (base / 2 + 1);
             self.vault.outbox_reschedule(item.id, now.saturating_add(delay), attempts)?;
             report.retrying += 1;
         }
@@ -542,10 +574,10 @@ impl Messenger {
         self.ingest_wire(&received.wire, Some(received.peer), now)
     }
 
-    /// Handles one envelope. `transport_peer` is the authenticated connection key, or
-    /// `None` for envelopes that arrived via the relay. In both cases the envelope's
-    /// own signature must come from a contact. `Err` means a storage failure, and the
-    /// caller must not ACK.
+    /// Handles one envelope. `transport_peer` is the authenticated connection key, or `None` for envelopes
+    /// that arrived via the relay. Envelopes from contacts are handled as before. An envelope from a
+    /// stranger is accepted only as a `Hello` with a valid, unused invite nonce, and anything else is
+    /// `Rejected`. `Err` means a storage failure, and the caller must not ACK.
     pub fn ingest_wire(
         &mut self,
         wire: &[u8],
@@ -555,19 +587,21 @@ impl Messenger {
         let Ok(opened) = envelope::open(&self.me, wire) else {
             return Ok(IngestOutcome::Rejected);
         };
-        let Some(contact) = self.contacts.iter().find(|c| c.signing == opened.sender).cloned() else {
-            return Ok(IngestOutcome::Rejected);
-        };
-        if let Some(peer) = transport_peer {
-            if peer != *contact.agreement.as_bytes() {
-                return Ok(IngestOutcome::Rejected);
-            }
-        }
         let Ok(frame) = parse_frame(&opened.message) else {
             return Ok(IngestOutcome::Rejected);
         };
         if frame.count == 0 || usize::from(frame.count) > MAX_PARTS || frame.index >= frame.count {
             return Ok(IngestOutcome::Rejected);
+        }
+
+        let Some(contact) = self.contacts.iter().find(|c| c.signing == opened.sender).cloned() else {
+            return self.handle_stranger(&opened.sender, &frame, transport_peer, now);
+        };
+        // The connection must belong to the device that signed the envelope.
+        if let Some(peer) = transport_peer {
+            if peer != *contact.agreement.as_bytes() {
+                return Ok(IngestOutcome::Rejected);
+            }
         }
 
         let conv = match frame.group {
@@ -593,6 +627,131 @@ impl Messenger {
             return self.apply_body(frame.id, body, origin, now);
         }
         self.receive_part(frame.id, frame.index, frame.count, frame.fragment, origin, now)
+    }
+
+    /// Only an invite acceptance (`Hello`) from a stranger is allowed, and it must be a single, direct envelope.
+    fn handle_stranger(
+        &mut self,
+        sender: &VerifyingKey,
+        frame: &Frame<'_>,
+        transport_peer: Option<[u8; 32]>,
+        now: u64,
+    ) -> Result<IngestOutcome, Error> {
+        if frame.group.is_some() || frame.count != 1 {
+            return Ok(IngestOutcome::Rejected);
+        }
+        let Ok(Body::Hello(bytes)) = Body::decode(frame.fragment) else {
+            return Ok(IngestOutcome::Rejected);
+        };
+        let Ok(hello) = Hello::decode(&bytes) else {
+            return Ok(IngestOutcome::Rejected);
+        };
+        self.accept_hello(hello, sender, transport_peer, now)
+    }
+
+    /// Checks an invite acceptance, then makes the scanner a contact, both ways, with no typed keys.
+    fn accept_hello(
+        &mut self,
+        hello: Hello,
+        sender: &VerifyingKey,
+        transport_peer: Option<[u8; 32]>,
+        now: u64,
+    ) -> Result<IngestOutcome, Error> {
+        if hello.identity.signing != *sender {
+            return Ok(IngestOutcome::Rejected);
+        }
+        if let Some(peer) = transport_peer {
+            if peer != *hello.identity.agreement.as_bytes() {
+                return Ok(IngestOutcome::Rejected);
+            }
+        }
+        // The invite must be one we issued, unexpired, and unused.
+        let key = invite_key(&hello.nonce);
+        let Some(expiry) = self.vault.kv_get(&key)? else {
+            return Ok(IngestOutcome::Rejected);
+        };
+        let expires_at = u64::from_be_bytes(expiry[..8].try_into().map_err(|_| Error::Storage)?);
+        if now > expires_at {
+            self.vault.kv_delete(&key)?;
+            return Ok(IngestOutcome::Rejected);
+        }
+        match self.ratchet.accept_bundle(&hello.identity.signing, &hello.bundle, &mut self.vault) {
+            Ok(_) => {}
+            Err(Error::BadSignature | Error::Malformed | Error::UnsupportedVersion) => {
+                return Ok(IngestOutcome::Rejected);
+            }
+            Err(e) => return Err(e),
+        }
+
+        // Consume the invite, so it can't be used a second time.
+        self.vault.kv_delete(&key)?;
+        self.add_contact(hello.identity.clone())?;
+        self.vault.set_address(hello.identity.signing.to_bytes(), &hello.address)?;
+        // Send our own bundle back, so the scanner can message us straight away.
+        self.publish_bundle(&hello.identity, &hello.address, now)?;
+        Ok(IngestOutcome::Applied)
+    }
+
+    /// Creates an invite that a contact can scan or paste to add this device automatically.
+    /// `address` is where this device can be reached directly. `relay` is an optional relay for when it can't be.
+    pub fn create_invite(&mut self, address: &str, relay: Option<([u8; 32], &str)>, now: u64) -> Result<String, Error> {
+        self.prune_invites(now)?;
+        let mut nonce = [0u8; 16];
+        OsRng.fill_bytes(&mut nonce);
+        let expires_at = now.saturating_add(INVITE_TTL_SECS);
+        self.vault.kv_put(&invite_key(&nonce), &expires_at.to_be_bytes())?;
+        Invite {
+            identity: self.me.public(),
+            address: address.to_string(),
+            nonce,
+            expires_at,
+            relay: relay.map(|(key, addr)| (key, addr.to_string())),
+        }
+        .encode()
+    }
+
+    /// Accepts an invite: adds the inviter as a contact and sends them a `Hello` with this device's details.
+    /// `my_address` is where this device can be reached. Returns the inviter's identity.
+    pub fn accept_invite(&mut self, text: &str, my_address: &str, now: u64) -> Result<PublicIdentity, Error> {
+        let invite = Invite::decode(text)?;
+        if now > invite.expires_at {
+            return Err(Error::InviteExpired);
+        }
+        if invite.identity.signing == self.me.public().signing {
+            return Err(Error::NotAuthorized);
+        }
+        if let Some((key, addr)) = &invite.relay {
+            if self.relay.is_none() {
+                self.set_relay(*key, addr);
+            }
+        }
+        self.add_contact(invite.identity.clone())?;
+        self.vault.set_address(invite.identity.signing.to_bytes(), &invite.address)?;
+        let hello = Hello {
+            identity: self.me.public(),
+            address: my_address.to_string(),
+            nonce: invite.nonce,
+            bundle: self.ratchet.bundle(&self.me, now)?,
+        };
+        self.enqueue(
+            new_id(),
+            Scope::Direct,
+            &[(invite.identity.clone(), invite.address.clone())],
+            &Body::Hello(hello.encode()?),
+            SendOptions::default(),
+            now,
+        )?;
+        Ok(invite.identity)
+    }
+
+    fn prune_invites(&mut self, now: u64) -> Result<(), Error> {
+        for (key, expiry) in self.vault.kv_scan(INVITE_KEY)? {
+            let expires_at = u64::from_be_bytes(expiry[..8].try_into().map_err(|_| Error::Storage)?);
+            if now > expires_at {
+                self.vault.kv_delete(&key)?;
+            }
+        }
+        Ok(())
     }
 
     fn receive_part(
@@ -705,6 +864,12 @@ impl Messenger {
                     Err(e) => Err(e),
                 }
             }
+            Body::Hello(_) => Ok(if origin.peer.is_some() {
+                // An existing contact sent a Hello. They're already in our contacts, so nothing to do.
+                IngestOutcome::Ignored
+            } else {
+                IngestOutcome::Rejected
+            }),
             Body::Roster(bytes) => self.accept_roster(bytes, origin.sender),
         }
     }
@@ -780,13 +945,12 @@ impl Messenger {
 /// Starts a listener whose handler stores each envelope in the shared messenger before ACKing.
 pub fn serve(bind_addr: &str, shared: Shared) -> Result<Listener, Error> {
     let guard = shared.lock().map_err(|_| Error::Storage)?;
-    let contacts = guard.contacts.clone();
     let state = Arc::clone(&shared);
     let handler: Handler = Arc::new(move |received: &Received| match state.lock() {
         Ok(mut m) => m.ingest(received, now_secs()).is_ok(),
         Err(_) => false,
     });
-    Listener::bind(bind_addr, &guard.me, &contacts, handler)
+    Listener::bind(bind_addr, &guard.me, handler)
 }
 
 fn new_id() -> MessageId {
@@ -899,4 +1063,12 @@ fn needs_ratchet(body: &Body) -> bool {
 /// Content that is stored as a message, as opposed to control traffic.
 fn is_content(body: &Body) -> bool {
     matches!(body, Body::Text { .. } | Body::Media { .. } | Body::Emoji(_))
+}
+
+/// Storage key for an invite nonce. The value is the expiry, as a big-endian u64.
+const INVITE_KEY: &str = "invite/";
+
+fn invite_key(nonce: &[u8; 16]) -> String {
+    let hex: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
+    format!("{INVITE_KEY}{hex}")
 }

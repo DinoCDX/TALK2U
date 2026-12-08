@@ -35,6 +35,8 @@ pub enum FfiError {
     StorageFailed,
     #[error("network delivery failed")]
     TransportFailed,
+    #[error("this invite has expired")]
+    InviteExpired,
     #[error("no secure session with this contact yet; wait for their key bundle")]
     NoSession,
     #[error("message is too long")]
@@ -50,6 +52,7 @@ impl From<Error> for FfiError {
             Error::Storage => FfiError::StorageFailed,
             Error::TooLarge => FfiError::MessageTooLarge,
             Error::NoSession => FfiError::NoSession,
+            Error::InviteExpired => FfiError::InviteExpired,
             Error::Transport => FfiError::TransportFailed,
             Error::Malformed | Error::PolicyOutOfRange => FfiError::InvalidInput,
             _ => FfiError::Failed,
@@ -504,4 +507,32 @@ impl FfiMessenger {
     pub fn recent_message_ids(&self, limit: u32) -> Result<Vec<Vec<u8>>, FfiError> {
         Ok(self.lock()?.recent_inbox(now_secs(), limit as usize)?.into_iter().map(|id| id.to_vec()).collect())
     }
+}
+
+#[uniffi::export]
+impl FfiMessenger {
+    /// Creates an invite to show as a QR code (see `inviteQrSvg`). `address` is where this device can be
+    /// reached. Pass a relay key and address to let contacts reach this device through a relay as well.
+    pub fn create_invite(&self, address: String, relay_public: Option<Vec<u8>>, relay_addr: Option<String>) -> Result<String, FfiError> {
+        let relay = match (relay_public, relay_addr) {
+            (Some(key), Some(addr)) => Some((<[u8; 32]>::try_from(key).map_err(|_| FfiError::InvalidKey)?, addr)),
+            (None, None) => None,
+            _ => return Err(FfiError::InvalidInput),
+        };
+        let relay_ref = relay.as_ref().map(|(key, addr)| (*key, addr.as_str()));
+        Ok(self.lock()?.create_invite(&address, relay_ref, now_secs())?)
+    }
+
+    /// Accepts a scanned or pasted invite. The inviter becomes a contact, and this device sends them its details
+    /// automatically. Returns the inviter's public key.
+    pub fn accept_invite(&self, invite: String, my_address: String) -> Result<Vec<u8>, FfiError> {
+        let identity = self.lock()?.accept_invite(&invite, &my_address, now_secs())?;
+        Ok(identity.to_bytes().to_vec())
+    }
+}
+
+/// Renders an invite (or any text) as an SVG QR code.
+#[uniffi::export]
+pub fn invite_qr_svg(text: String) -> Result<String, FfiError> {
+    Ok(crate::invite::qr_svg(&text)?)
 }

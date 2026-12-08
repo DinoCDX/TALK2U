@@ -27,6 +27,7 @@ const TAG_MEDIA: u8 = 5;
 const TAG_EMOJI: u8 = 6;
 const TAG_RATCHET: u8 = 7;
 const TAG_BUNDLE: u8 = 8;
+const TAG_HELLO: u8 = 9;
 /// Largest key bundle accepted (a few kilobytes in practice).
 pub const MAX_BUNDLE_BYTES: usize = 64 * 1024;
 
@@ -45,6 +46,8 @@ pub enum Body {
     Ratchet(Vec<u8>),
     /// A device's key bundle, used to start a Double Ratchet session.
     Bundle(Vec<u8>),
+    /// An invite acceptance: sent by the scanner to the inviter. See `invite::Hello`.
+    Hello(Vec<u8>),
 }
 
 impl Body {
@@ -65,6 +68,11 @@ impl Body {
             Body::Media { kind, mime, data } => media::validate(*kind, mime, data)?,
             Body::Bundle(b) => {
                 if b.len() > MAX_BUNDLE_BYTES {
+                    return Err(Error::TooLarge);
+                }
+            }
+            Body::Hello(h) => {
+                if h.len() > crate::invite::MAX_HELLO_BYTES {
                     return Err(Error::TooLarge);
                 }
             }
@@ -112,6 +120,11 @@ impl Body {
                 let mut out = vec![TAG_MEDIA, *kind as u8, mime.len() as u8];
                 out.extend_from_slice(mime.as_bytes());
                 out.extend_from_slice(data);
+                out
+            }
+            Body::Hello(bytes) => {
+                let mut out = vec![TAG_HELLO];
+                out.extend_from_slice(bytes);
                 out
             }
             Body::Ratchet(bytes) => {
@@ -185,6 +198,7 @@ impl Body {
             TAG_EMOJI => Ok(Body::Emoji(utf8(rest)?)),
             TAG_RATCHET => Ok(Body::Ratchet(rest.to_vec())),
             TAG_BUNDLE => Ok(Body::Bundle(rest.to_vec())),
+            TAG_HELLO => Ok(Body::Hello(rest.to_vec())),
             _ => Err(Error::Malformed),
         }
     }

@@ -27,6 +27,8 @@ pub enum Error {
     NotAuthorized,
     #[error("policy version is not newer than the current one")]
     StalePolicy,
+    #[error("invite has expired")]
+    InviteExpired,
     #[error("no secure session with this contact yet")]
     NoSession,
     #[error("storage failure")]

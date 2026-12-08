@@ -21,12 +21,13 @@ use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use rand_core::{OsRng, RngCore};
 use rusqlite::{params, Connection, OptionalExtension};
 use snow::params::NoiseParams;
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use x25519_dalek::{PublicKey as XPublic, StaticSecret};
 use zeroize::Zeroizing;
 
@@ -41,6 +42,32 @@ const FETCH_CONTEXT: &[u8] = b"p2p-relay 2026 fetch";
 const ACK_CONTEXT: &[u8] = b"p2p-relay 2026 ack";
 const TTL_SECS: u64 = 7 * 86_400;
 const MAX_PER_RECIPIENT: usize = 1_000;
+const MAX_TOTAL: usize = 100_000;
+
+/// Storage quotas. The relay refuses PUTs beyond them, so one sender can't fill the disk.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RelayLimits {
+    pub max_items_per_recipient: usize,
+    pub max_items_total: usize,
+    /// Total ciphertext bytes held for one recipient.
+    pub max_bytes_per_recipient: usize,
+    /// PUTs a single source address may make in a burst.
+    pub puts_burst: u32,
+    /// Sustained PUTs per second, per source address.
+    pub puts_per_second: f64,
+}
+
+impl Default for RelayLimits {
+    fn default() -> Self {
+        Self {
+            max_items_per_recipient: MAX_PER_RECIPIENT,
+            max_items_total: MAX_TOTAL,
+            max_bytes_per_recipient: 64 * 1024 * 1024,
+            puts_burst: 100,
+            puts_per_second: 20.0,
+        }
+    }
+}
 const MAX_FETCH: usize = 200;
 const MAX_CONNECTIONS: usize = 64;
 
@@ -64,10 +91,11 @@ CREATE INDEX IF NOT EXISTS relay_items_age ON relay_items (stored_at);
 
 struct Store {
     db: Connection,
+    limits: RelayLimits,
 }
 
 impl Store {
-    fn open(path: Option<&Path>) -> Result<Self, Error> {
+    fn open(path: Option<&Path>, limits: RelayLimits) -> Result<Self, Error> {
         let db = match path {
             Some(p) => {
                 let db = Connection::open(p)?;
@@ -78,7 +106,7 @@ impl Store {
         };
         db.pragma_update(None, "secure_delete", "ON")?;
         db.execute_batch(RELAY_SCHEMA)?;
-        Ok(Self { db })
+        Ok(Self { db, limits })
     }
 
     /// Loads the relay's key, or creates it on first run.
@@ -126,7 +154,16 @@ impl Store {
             params![recipient.as_slice()],
             |r| r.get(0),
         )?;
-        if count as usize >= MAX_PER_RECIPIENT {
+        let total: i64 = self.db.query_row("SELECT COUNT(*) FROM relay_items", [], |r| r.get(0))?;
+        if total as usize >= self.limits.max_items_total || count as usize >= self.limits.max_items_per_recipient {
+            return Ok(false);
+        }
+        let bytes: i64 = self.db.query_row(
+            "SELECT COALESCE(SUM(length(wire)), 0) FROM relay_items WHERE recipient = ?1",
+            params![recipient.as_slice()],
+            |r| r.get(0),
+        )?;
+        if bytes as usize + wire.len() > self.limits.max_bytes_per_recipient {
             return Ok(false);
         }
         self.db.execute(
@@ -163,6 +200,36 @@ impl Store {
 }
 
 /// A running relay with its own key pair. Clients must be given `public_key`.
+/// A token bucket per source address, so one host can't flood the gateway with PUTs.
+struct PutLimiter {
+    burst: f64,
+    per_second: f64,
+    buckets: HashMap<IpAddr, (f64, Instant)>,
+}
+
+impl PutLimiter {
+    fn new(limits: &RelayLimits) -> Self {
+        Self { burst: f64::from(limits.puts_burst), per_second: limits.puts_per_second, buckets: HashMap::new() }
+    }
+
+    fn allow(&mut self, ip: IpAddr, now: Instant) -> bool {
+        // Bound memory. A flood from many addresses can't grow this map without limit.
+        if self.buckets.len() > 10_000 {
+            self.buckets.clear();
+        }
+        let entry = self.buckets.entry(ip).or_insert((self.burst, now));
+        let elapsed = now.duration_since(entry.1).as_secs_f64();
+        entry.0 = (entry.0 + elapsed * self.per_second).min(self.burst);
+        entry.1 = now;
+        if entry.0 >= 1.0 {
+            entry.0 -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 pub struct RelayServer {
     addr: SocketAddr,
     public: [u8; 32],
@@ -173,16 +240,22 @@ pub struct RelayServer {
 impl RelayServer {
     /// An in-memory relay. Everything is forgotten when it stops.
     pub fn bind(bind_addr: &str) -> Result<Self, Error> {
-        Self::start(bind_addr, None)
+        Self::start(bind_addr, None, RelayLimits::default())
     }
 
     /// A relay whose queue and key persist in `path`.
     pub fn bind_persistent(bind_addr: &str, path: &Path) -> Result<Self, Error> {
-        Self::start(bind_addr, Some(path))
+        Self::start(bind_addr, Some(path), RelayLimits::default())
     }
 
-    fn start(bind_addr: &str, path: Option<&Path>) -> Result<Self, Error> {
-        let store = Store::open(path)?;
+    /// A persistent relay with custom storage quotas.
+    pub fn bind_persistent_with_limits(bind_addr: &str, path: &Path, limits: RelayLimits) -> Result<Self, Error> {
+        Self::start(bind_addr, Some(path), limits)
+    }
+
+    fn start(bind_addr: &str, path: Option<&Path>, limits: RelayLimits) -> Result<Self, Error> {
+        let store = Store::open(path, limits)?;
+        let limiter = Arc::new(Mutex::new(PutLimiter::new(&limits)));
         let secret = store.secret()?;
         let public = *XPublic::from(&StaticSecret::from(*secret)).as_bytes();
 
@@ -193,7 +266,7 @@ impl RelayServer {
         let store = Arc::new(Mutex::new(store));
         let stop = Arc::new(AtomicBool::new(false));
         let stop_loop = stop.clone();
-        let accept = thread::spawn(move || accept_loop(listener, secret, store, stop_loop));
+        let accept = thread::spawn(move || accept_loop(listener, secret, store, limiter, stop_loop));
 
         Ok(Self { addr, public, stop, accept: Some(accept) })
     }
@@ -220,6 +293,7 @@ fn accept_loop(
     listener: TcpListener,
     secret: Zeroizing<[u8; 32]>,
     store: Arc<Mutex<Store>>,
+    limiter: Arc<Mutex<PutLimiter>>,
     stop: Arc<AtomicBool>,
 ) {
     let secret = Arc::new(secret);
@@ -231,9 +305,9 @@ fn accept_loop(
                     continue;
                 }
                 active.fetch_add(1, Ordering::SeqCst);
-                let (secret, store, active) = (secret.clone(), store.clone(), active.clone());
+                let (secret, store, limiter, active) = (secret.clone(), store.clone(), limiter.clone(), active.clone());
                 thread::spawn(move || {
-                    let _ = serve_connection(stream, &secret, &store);
+                    let _ = serve_connection(stream, &secret, &store, &limiter);
                     active.fetch_sub(1, Ordering::SeqCst);
                 });
             }
@@ -242,7 +316,8 @@ fn accept_loop(
     }
 }
 
-fn serve_connection(mut stream: TcpStream, secret: &[u8; 32], store: &Mutex<Store>) -> Result<(), Error> {
+fn serve_connection(mut stream: TcpStream, secret: &[u8; 32], store: &Mutex<Store>, limiter: &Mutex<PutLimiter>) -> Result<(), Error> {
+    let source = stream.peer_addr().map(|a| a.ip()).unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
     stream.set_nonblocking(false).map_err(io_err)?;
     stream.set_read_timeout(Some(IO_TIMEOUT)).map_err(io_err)?;
     stream.set_write_timeout(Some(IO_TIMEOUT)).map_err(io_err)?;
@@ -269,6 +344,12 @@ fn serve_connection(mut stream: TcpStream, secret: &[u8; 32], store: &Mutex<Stor
         };
         let n = session.read_message(&frame, &mut buf).map_err(noise_err)?;
         let request = buf[..n].to_vec();
+        let rate_limited = request.first() == Some(&OP_PUT)
+            && !limiter.lock().unwrap_or_else(|e| e.into_inner()).allow(source, Instant::now());
+        if rate_limited {
+            send_plain(&mut stream, &mut session, &mut buf, &[OP_ERR])?;
+            return Ok(());
+        }
         match respond(&request, &nonce, store, now_secs()) {
             Some(replies) => {
                 for reply in replies {
