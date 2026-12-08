@@ -41,8 +41,19 @@ jobs:
       # Installing only the packages we need is more reliable than setup-android, which
       # fails while updating cmdline-tools on current runners.
       - name: Install SDK components
+        shell: bash
         run: |
-          sdkmanager --install "platforms;android-35" "build-tools;35.0.0" "ndk;${NDK_VERSION}"
+          # The runner's sdkmanager lives under a versioned cmdline-tools folder, and it isn't on PATH.
+          # Find the newest one rather than hard-coding a version.
+          SDKMANAGER=$(find "$ANDROID_SDK_ROOT/cmdline-tools" -path '*/bin/sdkmanager' 2>/dev/null | sort -V | tail -n 1)
+          if [ -z "$SDKMANAGER" ]; then
+            echo "No sdkmanager under $ANDROID_SDK_ROOT/cmdline-tools"
+            ls -la "$ANDROID_SDK_ROOT" || true
+            exit 1
+          fi
+          echo "Using $SDKMANAGER"
+          "$SDKMANAGER" --install "platforms;android-35" "build-tools;35.0.0" "ndk;${NDK_VERSION}"
+          echo "ANDROID_NDK_HOME=$ANDROID_SDK_ROOT/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@v2
       - name: Install cargo-ndk
         run: cargo install cargo-ndk --locked
