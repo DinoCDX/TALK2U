@@ -139,7 +139,7 @@ impl Vault {
     pub fn outbox_due(&self, now: u64) -> Result<Vec<OutboxItem>, Error> {
         let mut stmt = self.db.prepare(
             "SELECT id, recipient, addr, created_at, attempts, sealed FROM outbox
-             WHERE next_attempt <= ?1 ORDER BY next_attempt, id",
+             WHERE next_attempt <= ?1 ORDER BY next_attempt, rowid",
         )?;
         let rows = stmt.query_map(params![ts(now)], |r| {
             Ok((
