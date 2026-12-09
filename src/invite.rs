@@ -165,6 +165,14 @@ impl Hello {
     }
 }
 
+/// The modules of a QR code, row by row (`true` is dark), without a quiet zone. Apps that draw their own
+/// QR code (for example with Compose) use this instead of the SVG.
+pub fn qr_modules(text: &str) -> Result<(usize, Vec<bool>), Error> {
+    let code = QrCode::with_error_correction_level(text.as_bytes(), EcLevel::M).map_err(|_| Error::TooLarge)?;
+    let dark = code.to_colors().into_iter().map(|c| c == Color::Dark).collect();
+    Ok((code.width(), dark))
+}
+
 /// Renders text as an SVG QR code, with a four-module quiet zone. Medium error correction.
 pub fn qr_svg(text: &str) -> Result<String, Error> {
     let code = QrCode::with_error_correction_level(text.as_bytes(), EcLevel::M).map_err(|_| Error::TooLarge)?;

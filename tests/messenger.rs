@@ -307,3 +307,31 @@ fn recent_inbox_lists_received_messages_until_they_disappear() {
     p.bob.lock().unwrap().on_screen_lock().unwrap();
     assert_eq!(p.bob.lock().unwrap().recent_inbox(t, 10).unwrap(), vec![kept]);
 }
+
+/// Rebuilds an identity from its secret, so the test can open the same device twice.
+fn same_identity(id: &Identity) -> Identity {
+    let secret = id.secret_bytes();
+    let signing: [u8; 32] = secret[..32].try_into().unwrap();
+    let agreement: [u8; 32] = secret[32..].try_into().unwrap();
+    Identity::from_secret_bytes(signing, agreement)
+}
+
+#[test]
+fn contacts_survive_a_restart() {
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let path = std::env::temp_dir().join(format!("p2p-contacts-{}-{nanos}.db", std::process::id()));
+    let me = Identity::generate();
+    let bob = Identity::generate().public();
+    {
+        let vault = Vault::open(&path, [6; 32]).unwrap();
+        let m = Messenger::new(same_identity(&me), vault, vec![bob.clone()]).unwrap();
+        assert_eq!(m.contacts(), std::slice::from_ref(&bob));
+    }
+    // Reopen with no contact list. The vault should restore it.
+    let vault = Vault::open(&path, [6; 32]).unwrap();
+    let reopened = Messenger::new(same_identity(&me), vault, vec![]).unwrap();
+    assert_eq!(reopened.contacts(), &[bob]);
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+    }
+}

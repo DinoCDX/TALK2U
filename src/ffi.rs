@@ -35,6 +35,8 @@ pub enum FfiError {
     StorageFailed,
     #[error("network delivery failed")]
     TransportFailed,
+    #[error("no route to this contact: no direct address and no relay")]
+    Unreachable,
     #[error("this invite has expired")]
     InviteExpired,
     #[error("no secure session with this contact yet; wait for their key bundle")]
@@ -53,6 +55,7 @@ impl From<Error> for FfiError {
             Error::TooLarge => FfiError::MessageTooLarge,
             Error::NoSession => FfiError::NoSession,
             Error::InviteExpired => FfiError::InviteExpired,
+            Error::Unreachable => FfiError::Unreachable,
             Error::Transport => FfiError::TransportFailed,
             Error::Malformed | Error::PolicyOutOfRange => FfiError::InvalidInput,
             _ => FfiError::Failed,
@@ -513,22 +516,36 @@ impl FfiMessenger {
 impl FfiMessenger {
     /// Creates an invite to show as a QR code (see `inviteQrSvg`). `address` is where this device can be
     /// reached. Pass a relay key and address to let contacts reach this device through a relay as well.
-    pub fn create_invite(&self, address: String, relay_public: Option<Vec<u8>>, relay_addr: Option<String>) -> Result<String, FfiError> {
+    pub fn create_invite(&self, address: Option<String>, relay_public: Option<Vec<u8>>, relay_addr: Option<String>) -> Result<String, FfiError> {
         let relay = match (relay_public, relay_addr) {
             (Some(key), Some(addr)) => Some((<[u8; 32]>::try_from(key).map_err(|_| FfiError::InvalidKey)?, addr)),
             (None, None) => None,
             _ => return Err(FfiError::InvalidInput),
         };
         let relay_ref = relay.as_ref().map(|(key, addr)| (*key, addr.as_str()));
-        Ok(self.lock()?.create_invite(&address, relay_ref, now_secs())?)
+        Ok(self.lock()?.create_invite(address.as_deref(), relay_ref, now_secs())?)
     }
 
     /// Accepts a scanned or pasted invite. The inviter becomes a contact, and this device sends them its details
     /// automatically. Returns the inviter's public key.
-    pub fn accept_invite(&self, invite: String, my_address: String) -> Result<Vec<u8>, FfiError> {
-        let identity = self.lock()?.accept_invite(&invite, &my_address, now_secs())?;
+    pub fn accept_invite(&self, invite: String, my_address: Option<String>) -> Result<Vec<u8>, FfiError> {
+        let identity = self.lock()?.accept_invite(&invite, my_address.as_deref(), now_secs())?;
         Ok(identity.to_bytes().to_vec())
     }
+}
+
+/// A QR code's modules, row by row (`dark[y * size + x]` is true for a dark module).
+#[derive(uniffi::Record)]
+pub struct QrModules {
+    pub size: u32,
+    pub dark: Vec<bool>,
+}
+
+/// The modules of a QR code for an invite (or any text). Draw each dark module yourself.
+#[uniffi::export]
+pub fn invite_qr_modules(text: String) -> Result<QrModules, FfiError> {
+    let (size, dark) = crate::invite::qr_modules(&text)?;
+    Ok(QrModules { size: u32::try_from(size).map_err(|_| FfiError::MessageTooLarge)?, dark })
 }
 
 /// Renders an invite (or any text) as an SVG QR code.
@@ -536,3 +553,32 @@ impl FfiMessenger {
 pub fn invite_qr_svg(text: String) -> Result<String, FfiError> {
     Ok(crate::invite::qr_svg(&text)?)
 }
+
+#[uniffi::export]
+impl FfiMessenger {
+    /// Public keys of every contact.
+    pub fn contact_keys(&self) -> Result<Vec<Vec<u8>>, FfiError> {
+        Ok(self.lock()?.contacts().iter().map(|c| c.to_bytes().to_vec()).collect())
+    }
+
+    /// Sends a text to a contact, using the address the core already knows for them (from an invite or by hand).
+    pub fn send_text_to_contact(&self, to: Vec<u8>, text: String, options: FfiSendOptions) -> Result<Vec<u8>, FfiError> {
+        let to = pub_key(&to)?;
+        let mut messenger = self.lock()?;
+        let addr = messenger.address_of(&to)?.unwrap_or_default();
+        let body = Body::Text { reply_to: None, text };
+        Ok(messenger.send(&to, &addr, &body, opts(options), now_secs())?.to_vec())
+    }
+}
+
+#[uniffi::export]
+impl FfiMessenger {
+    /// Publishes this device's key bundle to a contact, using the address the core already knows for them.
+    pub fn publish_bundle_to_contact(&self, to: Vec<u8>) -> Result<(), FfiError> {
+        let to = pub_key(&to)?;
+        let mut messenger = self.lock()?;
+        let addr = messenger.address_of(&to)?.unwrap_or_default();
+        Ok(messenger.publish_bundle(&to, &addr, now_secs())?)
+    }
+}
+

@@ -156,9 +156,15 @@ pub fn chat_id(a: &PublicIdentity, b: &PublicIdentity) -> ConversationId {
 }
 
 impl Messenger {
+    /// Opens a messenger. Contacts saved in the vault are restored, along with any passed in here.
     pub fn new(me: Identity, mut vault: Vault, contacts: Vec<PublicIdentity>) -> Result<Self, Error> {
         let ratchet = Ratchet::open(&me, &mut vault)?;
+        let saved = vault.kv_scan(CONTACT_KEY)?;
         let mut m = Self { me, vault, contacts: Vec::new(), relay: None, ratchet };
+        for (_, bytes) in saved {
+            let contact = PublicIdentity::from_bytes(&bytes).ok_or(Error::Storage)?;
+            m.add_contact(contact)?;
+        }
         for c in contacts {
             m.add_contact(c)?;
         }
@@ -175,6 +181,8 @@ impl Messenger {
 
     pub fn add_contact(&mut self, contact: PublicIdentity) -> Result<(), Error> {
         self.vault.register_chat(chat_id(&self.me.public(), &contact))?;
+        let key = format!("{CONTACT_KEY}{}", hex(&contact.signing.to_bytes()));
+        self.vault.kv_put(&key, &contact.to_bytes())?;
         if !self.contacts.contains(&contact) {
             self.contacts.push(contact);
         }
@@ -389,6 +397,12 @@ impl Messenger {
         now: u64,
     ) -> Result<(), Error> {
         body.validate()?;
+        if matches!(scope, Scope::Direct)
+            && recipients.iter().any(|(_, addr)| addr.is_empty())
+            && self.relay.is_none()
+        {
+            return Err(Error::Unreachable);
+        }
         if let Some(secs) = opts.self_destruct_secs {
             if secs == 0 || secs > MAX_DISAPPEAR_SECS {
                 return Err(Error::PolicyOutOfRange);
@@ -491,11 +505,11 @@ impl Messenger {
                     .map(|((addr, recipient), items)| {
                         scope.spawn(move || {
                             let acked = match PublicIdentity::from_bytes(&recipient) {
-                                Some(peer) => {
+                                Some(peer) if !addr.is_empty() => {
                                     let wires: Vec<&[u8]> = items.iter().map(|i| i.wire.as_slice()).collect();
                                     transport::deliver_many(me, &peer, &addr, &wires).unwrap_or(0)
                                 }
-                                None => 0,
+                                _ => 0,
                             };
                             (items, acked)
                         })
@@ -686,15 +700,23 @@ impl Messenger {
         // Consume the invite, so it can't be used a second time.
         self.vault.kv_delete(&key)?;
         self.add_contact(hello.identity.clone())?;
-        self.vault.set_address(hello.identity.signing.to_bytes(), &hello.address)?;
+        if !hello.address.is_empty() {
+            self.vault.set_address(hello.identity.signing.to_bytes(), &hello.address)?;
+        }
         // Send our own bundle back, so the scanner can message us straight away.
-        self.publish_bundle(&hello.identity, &hello.address, now)?;
+        match self.publish_bundle(&hello.identity, &hello.address, now) {
+            Ok(()) | Err(Error::Unreachable) => {}
+            Err(e) => return Err(e),
+        }
         Ok(IngestOutcome::Applied)
     }
 
     /// Creates an invite that a contact can scan or paste to add this device automatically.
     /// `address` is where this device can be reached directly. `relay` is an optional relay for when it can't be.
-    pub fn create_invite(&mut self, address: &str, relay: Option<([u8; 32], &str)>, now: u64) -> Result<String, Error> {
+    pub fn create_invite(&mut self, address: Option<&str>, relay: Option<([u8; 32], &str)>, now: u64) -> Result<String, Error> {
+        if address.is_none() && relay.is_none() {
+            return Err(Error::Unreachable);
+        }
         self.prune_invites(now)?;
         let mut nonce = [0u8; 16];
         OsRng.fill_bytes(&mut nonce);
@@ -702,7 +724,7 @@ impl Messenger {
         self.vault.kv_put(&invite_key(&nonce), &expires_at.to_be_bytes())?;
         Invite {
             identity: self.me.public(),
-            address: address.to_string(),
+            address: address.unwrap_or("").to_string(),
             nonce,
             expires_at,
             relay: relay.map(|(key, addr)| (key, addr.to_string())),
@@ -712,7 +734,7 @@ impl Messenger {
 
     /// Accepts an invite: adds the inviter as a contact and sends them a `Hello` with this device's details.
     /// `my_address` is where this device can be reached. Returns the inviter's identity.
-    pub fn accept_invite(&mut self, text: &str, my_address: &str, now: u64) -> Result<PublicIdentity, Error> {
+    pub fn accept_invite(&mut self, text: &str, my_address: Option<&str>, now: u64) -> Result<PublicIdentity, Error> {
         let invite = Invite::decode(text)?;
         if now > invite.expires_at {
             return Err(Error::InviteExpired);
@@ -726,10 +748,12 @@ impl Messenger {
             }
         }
         self.add_contact(invite.identity.clone())?;
-        self.vault.set_address(invite.identity.signing.to_bytes(), &invite.address)?;
+        if !invite.address.is_empty() {
+            self.vault.set_address(invite.identity.signing.to_bytes(), &invite.address)?;
+        }
         let hello = Hello {
             identity: self.me.public(),
-            address: my_address.to_string(),
+            address: my_address.unwrap_or("").to_string(),
             nonce: invite.nonce,
             bundle: self.ratchet.bundle(&self.me, now)?,
         };
@@ -925,6 +949,11 @@ impl Messenger {
         }
     }
 
+    /// Where a contact can be reached directly, if it's known (from an invite, or set by hand).
+    pub fn address_of(&self, contact: &PublicIdentity) -> Result<Option<String>, Error> {
+        self.vault.address(contact.signing.to_bytes())
+    }
+
     /// Recently received messages that haven't expired, newest first.
     pub fn recent_inbox(&self, now: u64, limit: usize) -> Result<Vec<MessageId>, Error> {
         self.vault.recent_inbox(now, limit)
@@ -1063,6 +1092,13 @@ fn needs_ratchet(body: &Body) -> bool {
 /// Content that is stored as a message, as opposed to control traffic.
 fn is_content(body: &Body) -> bool {
     matches!(body, Body::Text { .. } | Body::Media { .. } | Body::Emoji(_))
+}
+
+/// Storage prefix for saved contacts. The value is the contact's 64-byte public identity.
+const CONTACT_KEY: &str = "contact/";
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Storage key for an invite nonce. The value is the expiry, as a big-endian u64.
